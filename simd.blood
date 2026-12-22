@@ -1,0 +1,350 @@
+/// SIMD-accelerated vector distance and SQ8 quantization kernels for `hnsw`.
+///
+/// Uses 4x-unrolled 128-bit `std.simd.f32x4.fma` (16 floats/iter — maps 1:1 to NEON/SSE
+/// registers without register spilling and auto-pairs on AVX2) plus hardware
+/// `std.simd.i8x16.sdot` (32 i8 MACs/iter). Every kernel is pure and strictly zero-allocation.
+namespace hnsw
+
+/// Symmetric scalar quantization scale for converting `f32` vectors to `i8` (`[-127, 127]`).
+@derive(std.Copy, std.Eq, std.Show)
+pub struct Sq8Scale {
+    pub scale: f32,
+}
+
+/// 4x-unrolled SIMD dot product of two equal-length `f32` slices (zero heap allocations).
+@inline(always)
+pub fn dot_f32(a: [f32], b: [f32]) -> f32 requires a.len() == b.len() {
+    let n = a.len()
+    let i: u64 = 0u64
+    let acc0 = std.simd.f32x4.splat(0.0f32)
+    let acc1 = std.simd.f32x4.splat(0.0f32)
+    let acc2 = std.simd.f32x4.splat(0.0f32)
+    let acc3 = std.simd.f32x4.splat(0.0f32)
+    while i + 16u64 <= n {
+        acc0 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(a, i), std.simd.f32x4.load_slice(b, i), acc0)
+        acc1 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(a, i + 4u64), std.simd.f32x4.load_slice(b, i + 4u64), acc1)
+        acc2 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(a, i + 8u64), std.simd.f32x4.load_slice(b, i + 8u64), acc2)
+        acc3 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(a, i + 12u64), std.simd.f32x4.load_slice(b, i + 12u64), acc3)
+        i += 16u64
+    }
+    let acc01 = std.simd.f32x4.add(acc0, acc1)
+    let acc23 = std.simd.f32x4.add(acc2, acc3)
+    let sum = std.simd.f32x4.reduce_add(std.simd.f32x4.add(acc01, acc23))
+    while i + 4u64 <= n {
+        let va = std.simd.f32x4.load_slice(a, i)
+        let vb = std.simd.f32x4.load_slice(b, i)
+        sum += std.simd.f32x4.reduce_add(std.simd.f32x4.mul(va, vb))
+        i += 4u64
+    }
+    while i < n {
+        sum += a[i] * b[i]
+        i += 1u64
+    }
+    sum
+}
+
+/// 4x-unrolled SIMD squared Euclidean distance (`sum((a[i] - b[i])^2)`). Zero heap allocations.
+@inline(always)
+pub fn l2_sq_f32(a: [f32], b: [f32]) -> f32 requires a.len() == b.len() {
+    let n = a.len()
+    let i: u64 = 0u64
+    let acc0 = std.simd.f32x4.splat(0.0f32)
+    let acc1 = std.simd.f32x4.splat(0.0f32)
+    let acc2 = std.simd.f32x4.splat(0.0f32)
+    let acc3 = std.simd.f32x4.splat(0.0f32)
+    while i + 16u64 <= n {
+        let d0 = std.simd.f32x4.sub(std.simd.f32x4.load_slice(a, i), std.simd.f32x4.load_slice(b, i))
+        let d1 = std.simd.f32x4.sub(std.simd.f32x4.load_slice(a, i + 4u64), std.simd.f32x4.load_slice(b, i + 4u64))
+        let d2 = std.simd.f32x4.sub(std.simd.f32x4.load_slice(a, i + 8u64), std.simd.f32x4.load_slice(b, i + 8u64))
+        let d3 = std.simd.f32x4.sub(std.simd.f32x4.load_slice(a, i + 12u64), std.simd.f32x4.load_slice(b, i + 12u64))
+        acc0 = std.simd.f32x4.fma(d0, d0, acc0)
+        acc1 = std.simd.f32x4.fma(d1, d1, acc1)
+        acc2 = std.simd.f32x4.fma(d2, d2, acc2)
+        acc3 = std.simd.f32x4.fma(d3, d3, acc3)
+        i += 16u64
+    }
+    let acc01 = std.simd.f32x4.add(acc0, acc1)
+    let acc23 = std.simd.f32x4.add(acc2, acc3)
+    let sum = std.simd.f32x4.reduce_add(std.simd.f32x4.add(acc01, acc23))
+    while i + 4u64 <= n {
+        let d = std.simd.f32x4.sub(std.simd.f32x4.load_slice(a, i), std.simd.f32x4.load_slice(b, i))
+        sum += std.simd.f32x4.reduce_add(std.simd.f32x4.mul(d, d))
+        i += 4u64
+    }
+    while i < n {
+        let d = a[i] - b[i]
+        sum += d * d
+        i += 1u64
+    }
+    sum
+}
+
+/// SIMD L2 norm (`sqrt(dot(a, a))`). Zero heap allocations.
+@inline(always)
+pub fn l2_norm_f32(a: [f32]) -> f32 {
+    std.f32.sqrt(dot_f32(a, a))
+}
+
+/// SIMD cosine distance (`1.0 - dot(a, b) / (||a|| * ||b||)`). Returns `1.0` if either norm is 0.
+pub fn cosine_dist_f32(a: [f32], b: [f32]) -> f32 requires a.len() == b.len() {
+    let n = a.len()
+    let i: u64 = 0u64
+    let ab0 = std.simd.f32x4.splat(0.0f32)
+    let aa0 = std.simd.f32x4.splat(0.0f32)
+    let bb0 = std.simd.f32x4.splat(0.0f32)
+    let ab1 = std.simd.f32x4.splat(0.0f32)
+    let aa1 = std.simd.f32x4.splat(0.0f32)
+    let bb1 = std.simd.f32x4.splat(0.0f32)
+    while i + 8u64 <= n {
+        let va0 = std.simd.f32x4.load_slice(a, i)
+        let vb0 = std.simd.f32x4.load_slice(b, i)
+        ab0 = std.simd.f32x4.fma(va0, vb0, ab0)
+        aa0 = std.simd.f32x4.fma(va0, va0, aa0)
+        bb0 = std.simd.f32x4.fma(vb0, vb0, bb0)
+        let va1 = std.simd.f32x4.load_slice(a, i + 4u64)
+        let vb1 = std.simd.f32x4.load_slice(b, i + 4u64)
+        ab1 = std.simd.f32x4.fma(va1, vb1, ab1)
+        aa1 = std.simd.f32x4.fma(va1, va1, aa1)
+        bb1 = std.simd.f32x4.fma(vb1, vb1, bb1)
+        i += 8u64
+    }
+    let dot = std.simd.f32x4.reduce_add(std.simd.f32x4.add(ab0, ab1))
+    let na = std.simd.f32x4.reduce_add(std.simd.f32x4.add(aa0, aa1))
+    let nb = std.simd.f32x4.reduce_add(std.simd.f32x4.add(bb0, bb1))
+    while i < n {
+        let x = a[i]
+        let y = b[i]
+        dot += x * y
+        na += x * x
+        nb += y * y
+        i += 1u64
+    }
+    let denom = std.f32.sqrt(na * nb)
+    if denom <= 0.0f32 { 1.0f32 } else { 1.0f32 - (dot / denom) }
+}
+
+/// Normalize `src` into `dst` (L2 unit norm). Returns the original L2 norm. Zero heap allocations.
+pub fn normalize_into(src: [f32], mut dst: [f32]) -> f32 requires src.len() == dst.len() {
+    let norm = l2_norm_f32(src)
+    let n = src.len()
+    if norm <= 0.0f32 {
+        for i in 0u64..n { dst[i] = 0.0f32 }
+        return 0.0f32
+    }
+    let inv = 1.0f32 / norm
+    let vinv = std.simd.f32x4.splat(inv)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        std.simd.f32x4.store_slice(std.simd.f32x4.mul(std.simd.f32x4.load_slice(src, i), vinv), mut dst, i)
+        std.simd.f32x4.store_slice(std.simd.f32x4.mul(std.simd.f32x4.load_slice(src, i + 4u64), vinv), mut dst, i + 4u64)
+        i += 8u64
+    }
+    while i < n {
+        dst[i] = src[i] * inv
+        i += 1u64
+    }
+    norm
+}
+
+/// Hardware-accelerated signed 8-bit integer dot product using `std.simd.i8x16.sdot` (32 MACs/iter).
+@inline(always)
+@overflow(wrap)
+pub fn sdot_i8(a: [i8], b: [i8]) -> i32 requires a.len() == b.len() {
+    let n = a.len()
+    let i: u64 = 0u64
+    let acc0 = std.simd.i32x4.splat(0i32)
+    let acc1 = std.simd.i32x4.splat(0i32)
+    while i + 32u64 <= n {
+        let va0 = std.simd.i8x16.load_slice(a, i)
+        let vb0 = std.simd.i8x16.load_slice(b, i)
+        acc0 = std.simd.i8x16.sdot(acc0, va0, vb0)
+        let va1 = std.simd.i8x16.load_slice(a, i + 16u64)
+        let vb1 = std.simd.i8x16.load_slice(b, i + 16u64)
+        acc1 = std.simd.i8x16.sdot(acc1, va1, vb1)
+        i += 32u64
+    }
+    while i + 16u64 <= n {
+        let va = std.simd.i8x16.load_slice(a, i)
+        let vb = std.simd.i8x16.load_slice(b, i)
+        acc0 = std.simd.i8x16.sdot(acc0, va, vb)
+        i += 16u64
+    }
+    let total = std.simd.i32x4.reduce_add(std.simd.i32x4.wrapping_add(acc0, acc1))
+    while i < n {
+        total = total + (a[i].to_i32() * b[i].to_i32())
+        i += 1u64
+    }
+    total
+}
+
+/// Symmetrically quantize `src` into `dst` (`[-127, 127]`), returning `Sq8Scale`. Zero allocations.
+pub fn quantize_sq8(src: [f32], mut dst: [i8]) -> Sq8Scale requires src.len() == dst.len() {
+    let n = src.len()
+    let max_abs = 0.0f32
+    let i: u64 = 0u64
+    let vmax = std.simd.f32x4.splat(0.0f32)
+    while i + 4u64 <= n {
+        let v = std.simd.f32x4.abs(std.simd.f32x4.load_slice(src, i))
+        vmax = std.simd.f32x4.max(vmax, v)
+        i += 4u64
+    }
+    max_abs = std.simd.f32x4.reduce_max(vmax)
+    while i < n {
+        let v = if src[i] < 0.0f32 { -src[i] } else { src[i] }
+        if v > max_abs { max_abs = v }
+        i += 1u64
+    }
+    if max_abs <= 0.0f32 {
+        for j in 0u64..n { dst[j] = 0i8 }
+        return Sq8Scale { scale: 0.0f32 }
+    }
+    let scale = max_abs / 127.0f32
+    let inv = 127.0f32 / max_abs
+    for j in 0u64..n {
+        let scaled = src[j] * inv
+        let rounded = if scaled >= 0.0f32 { scaled + 0.5f32 } else { scaled - 0.5f32 }
+        let clamped = if rounded > 127.0f32 { 127.0f32 } else if rounded < -127.0f32 { -127.0f32 } else { rounded }
+        dst[j] = clamped.to_i32().to_i8()
+    }
+    Sq8Scale { scale }
+}
+
+/// Approximate `f32` dot product from two SQ8-quantized vectors using hardware `i8x16.sdot`.
+@inline(always)
+pub fn sq8_dot_approx(a: [i8], sa: Sq8Scale, b: [i8], sb: Sq8Scale) -> f32 requires a.len() == b.len() {
+    sdot_i8(a, b).to_f32() * sa.scale * sb.scale
+}
+
+// ---------------------------------------------------------------------------
+// Internal arena-offset SIMD kernels (4x f32x4 FMA, zero slice overhead)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+fn dot_arena_query(arena: [f32], off: u64, query: [f32]) -> f32 {
+    let dim = query.len()
+    let i: u64 = 0u64
+    let acc0 = std.simd.f32x4.splat(0.0f32)
+    let acc1 = std.simd.f32x4.splat(0.0f32)
+    let acc2 = std.simd.f32x4.splat(0.0f32)
+    let acc3 = std.simd.f32x4.splat(0.0f32)
+    while i + 16u64 <= dim {
+        acc0 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(arena, off + i), std.simd.f32x4.load_slice(query, i), acc0)
+        acc1 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(arena, off + i + 4u64), std.simd.f32x4.load_slice(query, i + 4u64), acc1)
+        acc2 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(arena, off + i + 8u64), std.simd.f32x4.load_slice(query, i + 8u64), acc2)
+        acc3 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(arena, off + i + 12u64), std.simd.f32x4.load_slice(query, i + 12u64), acc3)
+        i += 16u64
+    }
+    let acc01 = std.simd.f32x4.add(acc0, acc1)
+    let acc23 = std.simd.f32x4.add(acc2, acc3)
+    let sum = std.simd.f32x4.reduce_add(std.simd.f32x4.add(acc01, acc23))
+    while i + 4u64 <= dim {
+        let va = std.simd.f32x4.load_slice(arena, off + i)
+        let vb = std.simd.f32x4.load_slice(query, i)
+        sum += std.simd.f32x4.reduce_add(std.simd.f32x4.mul(va, vb))
+        i += 4u64
+    }
+    while i < dim {
+        sum += arena[off + i] * query[i]
+        i += 1u64
+    }
+    sum
+}
+
+@inline(always)
+fn l2_sq_arena_query(arena: [f32], off: u64, query: [f32]) -> f32 {
+    let dim = query.len()
+    let i: u64 = 0u64
+    let acc0 = std.simd.f32x4.splat(0.0f32)
+    let acc1 = std.simd.f32x4.splat(0.0f32)
+    let acc2 = std.simd.f32x4.splat(0.0f32)
+    let acc3 = std.simd.f32x4.splat(0.0f32)
+    while i + 16u64 <= dim {
+        let d0 = std.simd.f32x4.sub(std.simd.f32x4.load_slice(arena, off + i), std.simd.f32x4.load_slice(query, i))
+        let d1 = std.simd.f32x4.sub(std.simd.f32x4.load_slice(arena, off + i + 4u64), std.simd.f32x4.load_slice(query, i + 4u64))
+        let d2 = std.simd.f32x4.sub(std.simd.f32x4.load_slice(arena, off + i + 8u64), std.simd.f32x4.load_slice(query, i + 8u64))
+        let d3 = std.simd.f32x4.sub(std.simd.f32x4.load_slice(arena, off + i + 12u64), std.simd.f32x4.load_slice(query, i + 12u64))
+        acc0 = std.simd.f32x4.fma(d0, d0, acc0)
+        acc1 = std.simd.f32x4.fma(d1, d1, acc1)
+        acc2 = std.simd.f32x4.fma(d2, d2, acc2)
+        acc3 = std.simd.f32x4.fma(d3, d3, acc3)
+        i += 16u64
+    }
+    let acc01 = std.simd.f32x4.add(acc0, acc1)
+    let acc23 = std.simd.f32x4.add(acc2, acc3)
+    let sum = std.simd.f32x4.reduce_add(std.simd.f32x4.add(acc01, acc23))
+    while i + 4u64 <= dim {
+        let d = std.simd.f32x4.sub(std.simd.f32x4.load_slice(arena, off + i), std.simd.f32x4.load_slice(query, i))
+        sum += std.simd.f32x4.reduce_add(std.simd.f32x4.mul(d, d))
+        i += 4u64
+    }
+    while i < dim {
+        let d = arena[off + i] - query[i]
+        sum += d * d
+        i += 1u64
+    }
+    sum
+}
+
+@inline(always)
+fn dot_arena_pair(arena: [f32], off_a: u64, off_b: u64, dim: u64) -> f32 {
+    let i: u64 = 0u64
+    let acc0 = std.simd.f32x4.splat(0.0f32)
+    let acc1 = std.simd.f32x4.splat(0.0f32)
+    let acc2 = std.simd.f32x4.splat(0.0f32)
+    let acc3 = std.simd.f32x4.splat(0.0f32)
+    while i + 16u64 <= dim {
+        acc0 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(arena, off_a + i), std.simd.f32x4.load_slice(arena, off_b + i), acc0)
+        acc1 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(arena, off_a + i + 4u64), std.simd.f32x4.load_slice(arena, off_b + i + 4u64), acc1)
+        acc2 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(arena, off_a + i + 8u64), std.simd.f32x4.load_slice(arena, off_b + i + 8u64), acc2)
+        acc3 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(arena, off_a + i + 12u64), std.simd.f32x4.load_slice(arena, off_b + i + 12u64), acc3)
+        i += 16u64
+    }
+    let acc01 = std.simd.f32x4.add(acc0, acc1)
+    let acc23 = std.simd.f32x4.add(acc2, acc3)
+    let sum = std.simd.f32x4.reduce_add(std.simd.f32x4.add(acc01, acc23))
+    while i + 4u64 <= dim {
+        let va = std.simd.f32x4.load_slice(arena, off_a + i)
+        let vb = std.simd.f32x4.load_slice(arena, off_b + i)
+        sum += std.simd.f32x4.reduce_add(std.simd.f32x4.mul(va, vb))
+        i += 4u64
+    }
+    while i < dim {
+        sum += arena[off_a + i] * arena[off_b + i]
+        i += 1u64
+    }
+    sum
+}
+
+@inline(always)
+fn l2_sq_arena_pair(arena: [f32], off_a: u64, off_b: u64, dim: u64) -> f32 {
+    let i: u64 = 0u64
+    let acc0 = std.simd.f32x4.splat(0.0f32)
+    let acc1 = std.simd.f32x4.splat(0.0f32)
+    let acc2 = std.simd.f32x4.splat(0.0f32)
+    let acc3 = std.simd.f32x4.splat(0.0f32)
+    while i + 16u64 <= dim {
+        let d0 = std.simd.f32x4.sub(std.simd.f32x4.load_slice(arena, off_a + i), std.simd.f32x4.load_slice(arena, off_b + i))
+        let d1 = std.simd.f32x4.sub(std.simd.f32x4.load_slice(arena, off_a + i + 4u64), std.simd.f32x4.load_slice(arena, off_b + i + 4u64))
+        let d2 = std.simd.f32x4.sub(std.simd.f32x4.load_slice(arena, off_a + i + 8u64), std.simd.f32x4.load_slice(arena, off_b + i + 8u64))
+        let d3 = std.simd.f32x4.sub(std.simd.f32x4.load_slice(arena, off_a + i + 12u64), std.simd.f32x4.load_slice(arena, off_b + i + 12u64))
+        acc0 = std.simd.f32x4.fma(d0, d0, acc0)
+        acc1 = std.simd.f32x4.fma(d1, d1, acc1)
+        acc2 = std.simd.f32x4.fma(d2, d2, acc2)
+        acc3 = std.simd.f32x4.fma(d3, d3, acc3)
+        i += 16u64
+    }
+    let acc01 = std.simd.f32x4.add(acc0, acc1)
+    let acc23 = std.simd.f32x4.add(acc2, acc3)
+    let sum = std.simd.f32x4.reduce_add(std.simd.f32x4.add(acc01, acc23))
+    while i + 4u64 <= dim {
+        let d = std.simd.f32x4.sub(std.simd.f32x4.load_slice(arena, off_a + i), std.simd.f32x4.load_slice(arena, off_b + i))
+        sum += std.simd.f32x4.reduce_add(std.simd.f32x4.mul(d, d))
+        i += 4u64
+    }
+    while i < dim {
+        let d = arena[off_a + i] - arena[off_b + i]
+        sum += d * d
+        i += 1u64
+    }
+    sum
+}

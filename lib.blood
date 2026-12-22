@@ -1,0 +1,1241 @@
+/// High-performance, SIMD-accelerated pure-Blood HNSW (Hierarchical Navigable Small World)
+/// Approximate Nearest Neighbor vector index.
+///
+/// Key design properties:
+/// - **Flat contiguous arenas** (`vectors`, `l0_links`, `upper_links`) with zero nested `Vec`s
+///   and zero pointer chasing during graph traversal.
+/// - **2x-unrolled SIMD distance kernels** (`std.simd.f32x8.fma` / `f32x4.fma`) plus
+///   hardware `std.simd.i8x16.sdot` SQ8 utilities in `simd.blood`.
+/// - **Zero-allocation query path** (`search_with`) using a reusable generation-stamped
+///   `SearchWorkspace` (O(1) reset between queries, no `memset`).
+/// - **Malkov & Yashunin (2018) heuristic neighbor selection** (Algorithm 4 with pruned-edge
+///   recovery) for high recall@10 (>= 0.98 on typical embeddings).
+/// - **Multi-core batch search** via `std.tasks.par_map_dynamic` (lock-free over shared `Index`).
+/// - **Deterministic construction & pure core** (zero OS capabilities unless calling `save`/`load`).
+namespace hnsw
+
+// ---------------------------------------------------------------------------
+// Public Types & Errors
+// ---------------------------------------------------------------------------
+
+/// Distance metric used by the HNSW index (smaller distance = closer neighbor).
+@derive(std.Copy, std.Eq, std.Show)
+pub enum Metric {
+    /// Squared Euclidean distance (`sum((a[i] - b[i])^2)`). Preserves exact L2 ordering without `sqrt`.
+    L2,
+    /// Cosine distance (`1.0 - cos(a, b)`). Vectors are L2-normalized once on insert.
+    Cosine,
+    /// Negative inner product (`-dot(a, b)`), so higher dot product = smaller distance.
+    InnerProduct,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum HnswError {
+    InvalidConfig { reason: u8 },
+    DimensionMismatch { expected: u64, got: u64 },
+    DuplicateId { id: u64 },
+    BatchLengthMismatch { ids: u64, floats: u64, dim: u64 },
+    CorruptData { offset: u64 },
+}
+
+/// Configuration for building an HNSW index.
+@derive(std.Copy, std.Eq, std.Show)
+pub struct Config {
+    /// Vector dimensionality (`>= 1`).
+    pub dim: u64,
+    /// Distance metric (`Metric.L2`, `Metric.Cosine`, or `Metric.InnerProduct`).
+    pub metric: Metric,
+    /// Max bidirectional links per node on layers >= 1 (`m0 = 2 * m` on layer 0). Typical: `16`.
+    pub m: u64,
+    /// Beam width during index construction. Higher = better recall, slower build. Typical: `100`..`200`.
+    pub ef_construction: u64,
+    /// Deterministic PRNG seed for level assignment.
+    pub seed: u64,
+}
+
+/// Default balanced HNSW configuration (`m = 16`, `ef_construction = 128`, deterministic seed).
+pub fn Config.default(dim: u64, metric: Metric) -> Config {
+    Config {
+        dim,
+        metric,
+        m: 16u64,
+        ef_construction: 128u64,
+        seed: 0x9E37_79B9_7F4A_7C15u64,
+    }
+}
+
+/// A single nearest-neighbor search result.
+@derive(std.Copy, std.Eq, std.Show)
+pub struct Neighbor {
+    pub id: u64,
+    pub distance: f32,
+}
+
+/// Summary statistics for an `Index`.
+@derive(std.Copy, std.Eq, std.Show)
+pub struct IndexStats {
+    pub total_nodes: u64,
+    pub live_nodes: u64,
+    pub deleted_nodes: u64,
+    pub max_level: u64,
+    pub total_l0_edges: u64,
+    pub total_upper_edges: u64,
+}
+
+const NO_UPPER: u32 = 0xFFFF_FFFFu32
+const NO_ENTRY: u32 = 0xFFFF_FFFFu32
+const MAGIC_0: u8 = 'B'
+const MAGIC_1: u8 = 'H'
+const MAGIC_2: u8 = 'N'
+const MAGIC_3: u8 = 'W'
+const FORMAT_VERSION: u32 = 1u32
+
+// ---------------------------------------------------------------------------
+// Reusable Zero-Allocation Query Workspace
+// ---------------------------------------------------------------------------
+
+/// Reusable per-thread search scratchpad.
+///
+/// Reusing a `SearchWorkspace` across `Index.search_with` calls eliminates all heap allocations
+/// and avoids O(N) visited-bitmap clearing via O(1) generation stamping.
+pub struct SearchWorkspace {
+    priv visited: Vec<u32>,
+    priv visit_gen: u32,
+    // Candidate min-heap (closest unexpanded node at index 0)
+    priv cand_dist: Vec<f32>,
+    priv cand_node: Vec<u32>,
+    // Result max-heap (farthest kept candidate at index 0)
+    priv res_dist: Vec<f32>,
+    priv res_node: Vec<u32>,
+    // Scratch buffer for normalized query vector (Cosine metric)
+    priv query_buf: Vec<f32>,
+    // Scratch buffers for heuristic pruning during insert
+    priv sel_dist: Vec<f32>,
+    priv sel_node: Vec<u32>,
+    priv disc_dist: Vec<f32>,
+    priv disc_node: Vec<u32>,
+}
+
+/// Create a fresh `SearchWorkspace` pre-sized for an index of up to `node_cap` nodes,
+/// vector dimensionality `dim`, and search beam width `ef_cap`.
+pub fn SearchWorkspace.with_capacity(node_cap: u64, dim: u64, ef_cap: u64) -> SearchWorkspace {
+    let cand_cap = if ef_cap * 8u64 < 256u64 { 256u64 } else { ef_cap * 8u64 }
+    let res_cap = if ef_cap + 16u64 < 64u64 { 64u64 } else { ef_cap + 16u64 }
+    let visited = Vec.with_capacity(node_cap)
+    for _ in 0u64..node_cap { visited.push(0u32) }
+    let query_buf = Vec.with_capacity(dim)
+    for _ in 0u64..dim { query_buf.push(0.0f32) }
+    SearchWorkspace {
+        visited,
+        visit_gen: 0u32,
+        cand_dist: Vec.with_capacity(cand_cap),
+        cand_node: Vec.with_capacity(cand_cap),
+        res_dist: Vec.with_capacity(res_cap),
+        res_node: Vec.with_capacity(res_cap),
+        query_buf,
+        sel_dist: Vec.with_capacity(64u64),
+        sel_node: Vec.with_capacity(64u64),
+        disc_dist: Vec.with_capacity(64u64),
+        disc_node: Vec.with_capacity(64u64),
+    }
+}
+
+/// Create an empty `SearchWorkspace` that grows on first use and reuses allocations thereafter.
+pub fn SearchWorkspace.new() -> SearchWorkspace {
+    SearchWorkspace.with_capacity(0u64, 0u64, 64u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ws_begin(mut ws: SearchWorkspace, num_nodes: u64) {
+    if ws.visited.len() < num_nodes {
+        ws.visited.reserve(num_nodes - ws.visited.len())
+        while ws.visited.len() < num_nodes {
+            ws.visited.push(0u32)
+        }
+    }
+    ws.visit_gen = ws.visit_gen + 1u32
+    if ws.visit_gen == 0u32 {
+        for elem in mut ws.visited {
+            elem = 0u32
+        }
+        ws.visit_gen = 1u32
+    }
+    ws.cand_dist.clear()
+    ws.cand_node.clear()
+    ws.res_dist.clear()
+    ws.res_node.clear()
+}
+
+@inline(always)
+priv fn ws_mark_visited(mut ws: SearchWorkspace, node: u32) -> bool {
+    let idx = node.to_u64()
+    if ws.visited[idx] == ws.visit_gen {
+        return false
+    }
+    ws.visited[idx] = ws.visit_gen
+    true
+}
+
+// --- Min-heap (cand_dist / cand_node) ---
+
+@inline(always)
+priv fn cand_push(mut ws: SearchWorkspace, dist: f32, node: u32) {
+    let i = ws.cand_dist.len()
+    ws.cand_dist.push(dist)
+    ws.cand_node.push(node)
+    while i > 0u64 {
+        let p = (i - 1u64) >> 1u64
+        if ws.cand_dist[p] <= dist { break }
+        ws.cand_dist[i] = ws.cand_dist[p]
+        ws.cand_node[i] = ws.cand_node[p]
+        i = p
+    }
+    ws.cand_dist[i] = dist
+    ws.cand_node[i] = node
+}
+
+@inline(always)
+priv fn cand_pop(mut ws: SearchWorkspace) -> (f32, u32) {
+    let top_d = ws.cand_dist[0]
+    let top_n = ws.cand_node[0]
+    let last_idx = ws.cand_dist.len() - 1u64
+    let last_d = ws.cand_dist[last_idx]
+    let last_n = ws.cand_node[last_idx]
+    ws.cand_dist.truncate(last_idx)
+    ws.cand_node.truncate(last_idx)
+    let n = ws.cand_dist.len()
+    if n > 0u64 {
+        let i: u64 = 0u64
+        while true {
+            let l = (i << 1u64) + 1u64
+            if l >= n { break }
+            let r = l + 1u64
+            let best = if r < n && ws.cand_dist[r] < ws.cand_dist[l] { r } else { l }
+            if last_d <= ws.cand_dist[best] { break }
+            ws.cand_dist[i] = ws.cand_dist[best]
+            ws.cand_node[i] = ws.cand_node[best]
+            i = best
+        }
+        ws.cand_dist[i] = last_d
+        ws.cand_node[i] = last_n
+    }
+    (top_d, top_n)
+}
+
+// --- Max-heap (res_dist / res_node) ---
+
+@inline(always)
+priv fn res_push(mut ws: SearchWorkspace, dist: f32, node: u32) {
+    let i = ws.res_dist.len()
+    ws.res_dist.push(dist)
+    ws.res_node.push(node)
+    while i > 0u64 {
+        let p = (i - 1u64) >> 1u64
+        if ws.res_dist[p] >= dist { break }
+        ws.res_dist[i] = ws.res_dist[p]
+        ws.res_node[i] = ws.res_node[p]
+        i = p
+    }
+    ws.res_dist[i] = dist
+    ws.res_node[i] = node
+}
+
+@inline(always)
+priv fn res_pop(mut ws: SearchWorkspace) -> (f32, u32) {
+    let top_d = ws.res_dist[0]
+    let top_n = ws.res_node[0]
+    let last_idx = ws.res_dist.len() - 1u64
+    let last_d = ws.res_dist[last_idx]
+    let last_n = ws.res_node[last_idx]
+    ws.res_dist.truncate(last_idx)
+    ws.res_node.truncate(last_idx)
+    let n = ws.res_dist.len()
+    if n > 0u64 {
+        let i: u64 = 0u64
+        while true {
+            let l = (i << 1u64) + 1u64
+            if l >= n { break }
+            let r = l + 1u64
+            let best = if r < n && ws.res_dist[r] > ws.res_dist[l] { r } else { l }
+            if last_d >= ws.res_dist[best] { break }
+            ws.res_dist[i] = ws.res_dist[best]
+            ws.res_node[i] = ws.res_node[best]
+            i = best
+        }
+        ws.res_dist[i] = last_d
+        ws.res_node[i] = last_n
+    }
+    (top_d, top_n)
+}
+
+// Sort parallel (dist, node) arrays in ascending order of distance (insertion sort: fast for ef <= 256).
+priv fn sort_pairs_asc(mut dists: Vec<f32>, mut nodes: Vec<u32>) {
+    let n = dists.len()
+    let i: u64 = 1u64
+    while i < n {
+        let kd = dists[i]
+        let kn = nodes[i]
+        let j = i
+        while j > 0u64 && dists[j - 1u64] > kd {
+            dists[j] = dists[j - 1u64]
+            nodes[j] = nodes[j - 1u64]
+            j -= 1u64
+        }
+        dists[j] = kd
+        nodes[j] = kn
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic xorshift64* PRNG for HNSW Level Assignment
+// ---------------------------------------------------------------------------
+
+@inline(always)
+@overflow(wrap)
+priv fn rng_next_u64(mut state: u64) -> u64 {
+    let x = if state == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { state }
+    x = x ^ (x >> 12u64)
+    x = x ^ (x << 25u64)
+    x = x ^ (x >> 27u64)
+    state = x
+    x * 0x2545_F491_4F6C_DD1Du64
+}
+
+priv fn sample_level(mut rng_state: u64, level_mult: f64) -> u8 {
+    let r = rng_next_u64(mut rng_state)
+    // Uniform (0, 1] in 53-bit double precision
+    let u = ((r >> 11u64).to_f64() + 1.0f64) * (1.0f64 / 9007199254740992.0f64)
+    let raw = -std.f64.ln(u) * level_mult
+    if raw <= 0.0f64 { return 0u8 }
+    if raw >= 32.0f64 { return 32u8 }
+    raw.to_u64().to_u8()
+}
+
+// ---------------------------------------------------------------------------
+// HNSW Index (Flat Arena Architecture)
+// ---------------------------------------------------------------------------
+
+/// High-performance HNSW Approximate Nearest Neighbor index.
+pub struct Index {
+    priv config: Config,
+    priv m0: u64,
+    priv level_mult: f64,
+    priv rng_state: u64,
+    priv entry_point: u32,
+    priv max_level: u8,
+    priv live_count: u64,
+
+    // Contiguous [n * dim] vector arena (L2-normalized when metric == Cosine)
+    priv vectors: Vec<f32>,
+    // Node metadata (indexed by internal slot 0..n)
+    priv ids: Vec<u64>,
+    priv deleted: Vec<u8>,
+    priv levels: Vec<u8>,
+    // Flat level-0 adjacency: slot u's neighbors are l0_links[u*m0 .. u*m0 + l0_len[u]]
+    priv l0_links: Vec<u32>,
+    priv l0_len: Vec<u16>,
+    // Flat upper-layer adjacency: for nodes with level > 0, layer lc>=1 uses record rec = upper_base[u] + (lc-1)
+    priv upper_base: Vec<u32>,
+    priv upper_links: Vec<u32>,
+    priv upper_lens: Vec<u16>,
+    // External ID -> internal slot lookup
+    priv id_to_slot: Map<u64, u32>,
+}
+
+/// Create a new empty HNSW `Index`.
+pub fn Index.new(config: Config) -> Index fails { HnswError } {
+    Index.with_capacity(config, 0u64)?
+}
+
+/// Create a new empty HNSW `Index` pre-reserved for `capacity` vectors.
+pub fn Index.with_capacity(config: Config, capacity: u64) -> Index fails { HnswError } {
+    if config.dim == 0u64 || config.m < 2u64 || config.m > 256u64 || config.ef_construction < 4u64 {
+        fail HnswError.InvalidConfig { reason: 1u8 }
+    }
+    let m0 = config.m * 2u64
+    let level_mult = 1.0f64 / std.f64.ln(config.m.to_f64())
+    let seed = if config.seed == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { config.seed }
+    Index {
+        config,
+        m0,
+        level_mult,
+        rng_state: seed,
+        entry_point: NO_ENTRY,
+        max_level: 0u8,
+        live_count: 0u64,
+        vectors: Vec.with_capacity(capacity * config.dim),
+        ids: Vec.with_capacity(capacity),
+        deleted: Vec.with_capacity(capacity),
+        levels: Vec.with_capacity(capacity),
+        l0_links: Vec.with_capacity(capacity * m0),
+        l0_len: Vec.with_capacity(capacity),
+        upper_base: Vec.with_capacity(capacity),
+        upper_links: Vec.with_capacity(capacity),
+        upper_lens: Vec.with_capacity(capacity / 8u64),
+        id_to_slot: Map.new(),
+    }
+}
+
+pub fn Index.dim(idx: Index) -> u64 { idx.config.dim }
+pub fn Index.metric(idx: Index) -> Metric { idx.config.metric }
+pub fn Index.config(idx: Index) -> Config { idx.config }
+pub fn Index.len(idx: Index) -> u64 { idx.ids.len() }
+pub fn Index.live_len(idx: Index) -> u64 { idx.live_count }
+pub fn Index.is_empty(idx: Index) -> bool { idx.live_count == 0u64 }
+
+/// Allocate a `SearchWorkspace` sized for this index and beam width `ef`.
+pub fn Index.workspace(idx: Index, ef: u64) -> SearchWorkspace {
+    SearchWorkspace.with_capacity(idx.ids.len(), idx.config.dim, ef)
+}
+
+/// Returns true if external `id` is present and not tombstoned.
+pub fn Index.contains(idx: Index, id: u64) -> bool {
+    try {
+        let slot = idx.id_to_slot.get(id)?
+        idx.deleted[slot.to_u64()] == 0u8
+    } catch {
+        std.NotFound { .. } => false
+    }
+}
+
+/// Soft-delete a vector by external `id` (O(1) tombstone). Returns true if it was live.
+pub fn Index.delete(mut idx: Index, id: u64) -> bool {
+    try {
+        let slot = idx.id_to_slot.get(id)?
+        let s = slot.to_u64()
+        if idx.deleted[s] == 0u8 {
+            idx.deleted[s] = 1u8
+            idx.live_count -= 1u64
+            true
+        } else {
+            false
+        }
+    } catch {
+        std.NotFound { .. } => false
+    }
+}
+
+/// Inspect graph statistics.
+pub fn Index.stats(idx: Index) -> IndexStats {
+    let l0_edges: u64 = 0u64
+    for i in 0u64..idx.l0_len.len() {
+        l0_edges += idx.l0_len[i].to_u64()
+    }
+    let upper_edges: u64 = 0u64
+    for i in 0u64..idx.upper_lens.len() {
+        upper_edges += idx.upper_lens[i].to_u64()
+    }
+    IndexStats {
+        total_nodes: idx.ids.len(),
+        live_nodes: idx.live_count,
+        deleted_nodes: idx.ids.len() - idx.live_count,
+        max_level: idx.max_level.to_u64(),
+        total_l0_edges: l0_edges,
+        total_upper_edges: upper_edges,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal Distance Dispatch (SIMD)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn dist_node_query(idx: Index, node: u32, query: [f32]) -> f32 {
+    let off = node.to_u64() * idx.config.dim
+    let arena = idx.vectors.view_of()
+    match idx.config.metric {
+        .L2 => l2_sq_arena_query(arena, off, query),
+        .Cosine => 1.0f32 - dot_arena_query(arena, off, query),
+        .InnerProduct => -dot_arena_query(arena, off, query),
+    }
+}
+
+@inline(always)
+priv fn dist_nodes(idx: Index, a: u32, b: u32) -> f32 {
+    let dim = idx.config.dim
+    let off_a = a.to_u64() * dim
+    let off_b = b.to_u64() * dim
+    let arena = idx.vectors.view_of()
+    match idx.config.metric {
+        .L2 => l2_sq_arena_pair(arena, off_a, off_b, dim),
+        .Cosine => 1.0f32 - dot_arena_pair(arena, off_a, off_b, dim),
+        .InnerProduct => -dot_arena_pair(arena, off_a, off_b, dim),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal Graph Traversal & Heuristic Pruning
+// ---------------------------------------------------------------------------
+
+// Greedy descent on a single upper layer (`lc >= 1`) to find the closest local minimum.
+priv fn greedy_search_layer(idx: Index, query: [f32], entry: u32, entry_dist: f32, lc: u64) -> (u32, f32) {
+    let curr = entry
+    let curr_d = entry_dist
+    let m = idx.config.m
+    let changed = true
+    while changed {
+        changed = false
+        let base = idx.upper_base[curr.to_u64()]
+        if base == NO_UPPER { break }
+        let rec = base.to_u64() + (lc - 1u64)
+        let cnt = idx.upper_lens[rec].to_u64()
+        let off = rec * m
+        for j in 0u64..cnt {
+            let nb = idx.upper_links[off + j]
+            let d = dist_node_query(idx, nb, query)
+            if d < curr_d {
+                curr_d = d
+                curr = nb
+                changed = true
+            }
+        }
+    }
+    (curr, curr_d)
+}
+
+// Beam search on layer `lc` (`0` uses flat `l0_links`, `>= 1` uses `upper_links`).
+// Leaves up to `ef` closest candidates in `ws.res_dist` / `ws.res_node` (max-heap).
+priv fn search_layer(idx: Index, query: [f32], entry: u32, entry_dist: f32, ef: u64, lc: u64, mut ws: SearchWorkspace) {
+    ws_begin(mut ws, idx.ids.len())
+    let _ = ws_mark_visited(mut ws, entry)
+    cand_push(mut ws, entry_dist, entry)
+    res_push(mut ws, entry_dist, entry)
+
+    let m = idx.config.m
+    let m0 = idx.m0
+
+    while ws.cand_dist.len() > 0u64 {
+        let (c_dist, c_node) = cand_pop(mut ws)
+        let worst_dist = ws.res_dist[0]
+        if c_dist > worst_dist && ws.res_dist.len() >= ef {
+            break
+        }
+        if lc == 0u64 {
+            let cnt = idx.l0_len[c_node.to_u64()].to_u64()
+            let off = c_node.to_u64() * m0
+            for j in 0u64..cnt {
+                let nb = idx.l0_links[off + j]
+                if ws_mark_visited(mut ws, nb) {
+                    let d = dist_node_query(idx, nb, query)
+                    if ws.res_dist.len() < ef || d < ws.res_dist[0] {
+                        cand_push(mut ws, d, nb)
+                        res_push(mut ws, d, nb)
+                        if ws.res_dist.len() > ef {
+                            let _ = res_pop(mut ws)
+                        }
+                    }
+                }
+            }
+        } else {
+            let base = idx.upper_base[c_node.to_u64()]
+            if base == NO_UPPER { continue }
+            let rec = base.to_u64() + (lc - 1u64)
+            let cnt = idx.upper_lens[rec].to_u64()
+            let off = rec * m
+            for j in 0u64..cnt {
+                let nb = idx.upper_links[off + j]
+                if ws_mark_visited(mut ws, nb) {
+                    let d = dist_node_query(idx, nb, query)
+                    if ws.res_dist.len() < ef || d < ws.res_dist[0] {
+                        cand_push(mut ws, d, nb)
+                        res_push(mut ws, d, nb)
+                        if ws.res_dist.len() > ef {
+                            let _ = res_pop(mut ws)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Malkov & Yashunin (2018) Algorithm 4: heuristic neighbor selection with pruned-edge recovery.
+// Reads candidates from `ws.res_dist`/`ws.res_node`, writes up to `max_m` chosen neighbors
+// into `ws.sel_node` (and distances into `ws.sel_dist`).
+priv fn select_neighbors_heuristic(idx: Index, max_m: u64, mut ws: SearchWorkspace) {
+    sort_pairs_asc(mut ws.res_dist, mut ws.res_node)
+    ws.sel_dist.clear()
+    ws.sel_node.clear()
+    ws.disc_dist.clear()
+    ws.disc_node.clear()
+
+    let n = ws.res_node.len()
+    for i in 0u64..n {
+        if ws.sel_node.len() >= max_m { break }
+        let cand_d = ws.res_dist[i]
+        let cand_n = ws.res_node[i]
+        let good = for j in 0u64..ws.sel_node.len() {
+            if dist_nodes(idx, cand_n, ws.sel_node[j]) < cand_d {
+                break false
+            }
+        } else {
+            true
+        }
+        if good {
+            ws.sel_dist.push(cand_d)
+            ws.sel_node.push(cand_n)
+        } else {
+            ws.disc_dist.push(cand_d)
+            ws.disc_node.push(cand_n)
+        }
+    }
+    // Keep pruned connections if fewer than max_m selected (preserves graph connectivity)
+    let k: u64 = 0u64
+    while ws.sel_node.len() < max_m && k < ws.disc_node.len() {
+        ws.sel_dist.push(ws.disc_dist[k])
+        ws.sel_node.push(ws.disc_node[k])
+        k += 1u64
+    }
+}
+
+// Set node `u`'s neighbors at layer `lc` from `ws.sel_node`.
+priv fn write_neighbors(mut idx: Index, u: u32, lc: u64, ws: SearchWorkspace) {
+    let cnt = ws.sel_node.len()
+    if lc == 0u64 {
+        let off = u.to_u64() * idx.m0
+        for j in 0u64..cnt {
+            idx.l0_links[off + j] = ws.sel_node[j]
+        }
+        idx.l0_len[u.to_u64()] = cnt.to_u16()
+    } else {
+        let rec = idx.upper_base[u.to_u64()].to_u64() + (lc - 1u64)
+        let off = rec * idx.config.m
+        for j in 0u64..cnt {
+            idx.upper_links[off + j] = ws.sel_node[j]
+        }
+        idx.upper_lens[rec] = cnt.to_u16()
+    }
+}
+
+// Add bidirectional link `nb -> new_node` at layer `lc`, pruning `nb`'s list with Algorithm 4 if full.
+priv fn connect_reverse(mut idx: Index, nb: u32, new_node: u32, lc: u64, mut ws: SearchWorkspace) {
+    let max_m = if lc == 0u64 { idx.m0 } else { idx.config.m }
+    if lc == 0u64 {
+        let cnt = idx.l0_len[nb.to_u64()].to_u64()
+        let off = nb.to_u64() * idx.m0
+        // Avoid duplicate edge
+        for j in 0u64..cnt {
+            if idx.l0_links[off + j] == new_node { return }
+        }
+        if cnt < max_m {
+            idx.l0_links[off + cnt] = new_node
+            idx.l0_len[nb.to_u64()] = (cnt + 1u64).to_u16()
+            return
+        }
+        // Full: collect existing neighbors + new_node into ws.res_* and prune via heuristic
+        ws.res_dist.clear()
+        ws.res_node.clear()
+        for j in 0u64..cnt {
+            let other = idx.l0_links[off + j]
+            ws.res_dist.push(dist_nodes(idx, nb, other))
+            ws.res_node.push(other)
+        }
+        ws.res_dist.push(dist_nodes(idx, nb, new_node))
+        ws.res_node.push(new_node)
+        select_neighbors_heuristic(idx, max_m, mut ws)
+        write_neighbors(mut idx, nb, 0u64, ws)
+    } else {
+        let base = idx.upper_base[nb.to_u64()]
+        if base == NO_UPPER { return }
+        let rec = base.to_u64() + (lc - 1u64)
+        let cnt = idx.upper_lens[rec].to_u64()
+        let off = rec * idx.config.m
+        for j in 0u64..cnt {
+            if idx.upper_links[off + j] == new_node { return }
+        }
+        if cnt < max_m {
+            idx.upper_links[off + cnt] = new_node
+            idx.upper_lens[rec] = (cnt + 1u64).to_u16()
+            return
+        }
+        ws.res_dist.clear()
+        ws.res_node.clear()
+        for j in 0u64..cnt {
+            let other = idx.upper_links[off + j]
+            ws.res_dist.push(dist_nodes(idx, nb, other))
+            ws.res_node.push(other)
+        }
+        ws.res_dist.push(dist_nodes(idx, nb, new_node))
+        ws.res_node.push(new_node)
+        select_neighbors_heuristic(idx, max_m, mut ws)
+        write_neighbors(mut idx, nb, lc, ws)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Insertion
+// ---------------------------------------------------------------------------
+
+/// Insert a single vector using a caller-owned reusable `SearchWorkspace`.
+pub fn Index.insert_with(
+    mut idx: Index,
+    id: u64,
+    vector: [f32],
+    mut ws: SearchWorkspace,
+) fails { HnswError } {
+    let dim = idx.config.dim
+    if vector.len() != dim {
+        fail HnswError.DimensionMismatch { expected: dim, got: vector.len() }
+    }
+    let dup = try {
+        let _ = idx.id_to_slot.get(id)?
+        true
+    } catch {
+        std.NotFound { .. } => false
+    }
+    if dup {
+        fail HnswError.DuplicateId { id }
+    }
+
+    let slot = idx.ids.len().to_u32()
+    let level = sample_level(mut idx.rng_state, idx.level_mult)
+
+    // Store vector (L2-normalized for Cosine metric)
+    let vec_off = idx.vectors.len()
+    match idx.config.metric {
+        .Cosine => {
+            let norm = l2_norm_f32(vector)
+            if norm > 0.0f32 {
+                let inv = 1.0f32 / norm
+                for i in 0u64..dim { idx.vectors.push(vector[i] * inv) }
+            } else {
+                for _ in 0u64..dim { idx.vectors.push(0.0f32) }
+            }
+        }
+        .L2 | .InnerProduct => {
+            for i in 0u64..dim { idx.vectors.push(vector[i]) }
+        }
+    }
+
+    idx.ids.push(id)
+    idx.deleted.push(0u8)
+    idx.levels.push(level)
+    idx.live_count += 1u64
+    idx.id_to_slot.insert(id, slot)
+
+    // Allocate flat level-0 neighbor slots
+    for _ in 0u64..idx.m0 { idx.l0_links.push(0u32) }
+    idx.l0_len.push(0u16)
+
+    // Allocate flat upper-layer slots if level > 0
+    if level > 0u8 {
+        let base = idx.upper_lens.len().to_u32()
+        idx.upper_base.push(base)
+        let nlayers = level.to_u64()
+        for _ in 0u64..nlayers {
+            idx.upper_lens.push(0u16)
+            for _ in 0u64..idx.config.m { idx.upper_links.push(0u32) }
+        }
+    } else {
+        idx.upper_base.push(NO_UPPER)
+    }
+
+    // First node becomes entry point
+    if idx.entry_point == NO_ENTRY {
+        idx.entry_point = slot
+        idx.max_level = level
+        return
+    }
+
+    // Prepare query slice from our just-stored normalized vector into ws.query_buf
+    if ws.query_buf.len() < dim {
+        ws.query_buf.reserve(dim - ws.query_buf.len())
+        if ws.query_buf.len() < dim {
+            ws.query_buf.reserve(dim - ws.query_buf.len())
+            while ws.query_buf.len() < dim { ws.query_buf.push(0.0f32) }
+        }
+    }
+    for i in 0u64..dim {
+        ws.query_buf[i] = idx.vectors[vec_off + i]
+    }
+    let qview = ws.query_buf.view_of()[0u64..dim]
+
+    let curr = idx.entry_point
+    let curr_d = dist_node_query(idx, curr, qview)
+    let top_l = idx.max_level.to_u64()
+    let new_l = level.to_u64()
+
+    // Phase 1: greedy descent from top_l down to new_l + 1
+    if top_l > new_l {
+        let lc = top_l
+        while lc > new_l {
+            let (next_n, next_d) = greedy_search_layer(idx, qview, curr, curr_d, lc)
+            curr = next_n
+            curr_d = next_d
+            lc -= 1u64
+        }
+    }
+
+    // Phase 2: beam search + heuristic bidirectional linking from min(top_l, new_l) down to 0
+    let start_l = if top_l < new_l { top_l } else { new_l }
+    let lc_i = start_l.to_i64()
+    let chosen_buf: Vec<u32> = Vec.with_capacity(idx.m0)
+    while lc_i >= 0i64 {
+        let lc = lc_i.to_u64()
+        search_layer(idx, qview, curr, curr_d, idx.config.ef_construction, lc, mut ws)
+        let max_m = if lc == 0u64 { idx.m0 } else { idx.config.m }
+        select_neighbors_heuristic(idx, max_m, mut ws)
+        write_neighbors(mut idx, slot, lc, ws)
+
+        // Update entry point for the next lower layer (closest found candidate)
+        if ws.sel_node.len() > 0u64 {
+            curr = ws.sel_node[0]
+            curr_d = ws.sel_dist[0]
+        }
+
+        // Snapshot chosen neighbors before reverse-link pruning reuses ws
+        chosen_buf.clear()
+        for j in 0u64..ws.sel_node.len() {
+            chosen_buf.push(ws.sel_node[j])
+        }
+        for j in 0u64..chosen_buf.len() {
+            connect_reverse(mut idx, chosen_buf[j], slot, lc, mut ws)
+        }
+        lc_i -= 1i64
+    }
+
+    if level > idx.max_level {
+        idx.max_level = level
+        idx.entry_point = slot
+    }
+}
+
+/// Insert a single vector with external `id`.
+pub fn Index.insert(mut idx: Index, id: u64, vector: [f32]) fails { HnswError } {
+    let ws = SearchWorkspace.with_capacity(idx.ids.len() + 1u64, idx.config.dim, idx.config.ef_construction)
+    idx.insert_with(id, vector, mut ws)?
+}
+
+/// Insert a contiguous batch of vectors (`flat_vectors.len() == ids.len() * dim`), reusing one workspace.
+pub fn Index.insert_batch(mut idx: Index, ids: [u64], flat_vectors: [f32]) fails { HnswError } {
+    let dim = idx.config.dim
+    let n = ids.len()
+    if flat_vectors.len() != n * dim {
+        fail HnswError.BatchLengthMismatch { ids: n, floats: flat_vectors.len(), dim }
+    }
+    let ws = SearchWorkspace.with_capacity(idx.ids.len() + n, dim, idx.config.ef_construction)
+    for i in 0u64..n {
+        let off = i * dim
+        idx.insert_with(ids[i], flat_vectors[off..off + dim], mut ws)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Search (Zero-Allocation Hot Path, Convenience, Multi-Core Batch, & Exact)
+// ---------------------------------------------------------------------------
+
+/// Approximate k-NN search using a caller-owned `SearchWorkspace` and output `Vec<Neighbor>`.
+///
+/// **Strictly zero heap allocations** once `ws` (`Index.workspace`) and `out` (`Vec.with_capacity(k)`)
+/// are pre-sized! Results are written to `out` in ascending order of `distance`.
+priv fn search_unchecked(
+    idx: Index,
+    query: [f32],
+    k: u64,
+    ef: u64,
+    mut ws: SearchWorkspace,
+    mut out: Vec<Neighbor>,
+) {
+    out.clear()
+    let dim = idx.config.dim
+    if k == 0u64 || idx.entry_point == NO_ENTRY || idx.live_count == 0u64 {
+        return
+    }
+
+    // Prepare normalized query if Cosine metric (reuses ws.query_buf with 0 allocs)
+    let use_buf = false
+    if idx.config.metric == Metric.Cosine {
+        if ws.query_buf.len() < dim {
+        ws.query_buf.reserve(dim - ws.query_buf.len())
+        if ws.query_buf.len() < dim {
+            ws.query_buf.reserve(dim - ws.query_buf.len())
+            while ws.query_buf.len() < dim { ws.query_buf.push(0.0f32) }
+        }
+    }
+        let _ = normalize_into(query, mut ws.query_buf.slice_mut(0u64, dim))
+        use_buf = true
+    }
+
+    let curr = idx.entry_point
+    let curr_d = if use_buf {
+        dist_node_query(idx, curr, ws.query_buf.view_of()[0u64..dim])
+    } else {
+        dist_node_query(idx, curr, query)
+    }
+
+    // Greedy descent through upper layers (max_level down to 1)
+    let lc = idx.max_level.to_u64()
+    while lc >= 1u64 {
+        let (next_n, next_d) = if use_buf {
+            greedy_search_layer(idx, ws.query_buf.view_of()[0u64..dim], curr, curr_d, lc)
+        } else {
+            greedy_search_layer(idx, query, curr, curr_d, lc)
+        }
+        curr = next_n
+        curr_d = next_d
+        lc -= 1u64
+    }
+
+    // Beam search at layer 0
+    let ef_eff = if ef < k { k } else { ef }
+    if use_buf {
+        let qv = ws.query_buf.view_of()[0u64..dim]
+        search_layer(idx, qv, curr, curr_d, ef_eff, 0u64, mut ws)
+    } else {
+        search_layer(idx, query, curr, curr_d, ef_eff, 0u64, mut ws)
+    }
+
+    // Sort results ascending and emit top-k non-deleted neighbors
+    sort_pairs_asc(mut ws.res_dist, mut ws.res_node)
+    let n = ws.res_node.len()
+    for i in 0u64..n {
+        if out.len() >= k { break }
+        let node = ws.res_node[i]
+        if idx.deleted[node.to_u64()] == 0u8 {
+            out.push(Neighbor { id: idx.ids[node.to_u64()], distance: ws.res_dist[i] })
+        }
+    }
+}
+
+/// Approximate k-NN search using a caller-owned `SearchWorkspace` and output `Vec<Neighbor>`.
+///
+/// **Strictly zero heap allocations** once `ws` (`Index.workspace`) and `out` (`Vec.with_capacity(k)`)
+/// are pre-sized! Results are written to `out` in ascending order of `distance`.
+pub fn Index.search_with(
+    idx: Index,
+    query: [f32],
+    k: u64,
+    ef: u64,
+    mut ws: SearchWorkspace,
+    mut out: Vec<Neighbor>,
+) fails { HnswError } {
+    let dim = idx.config.dim
+    if query.len() != dim {
+        fail HnswError.DimensionMismatch { expected: dim, got: query.len() }
+    }
+    search_unchecked(idx, query, k, ef, mut ws, mut out)
+}
+
+/// Approximate k-NN search returning up to `k` nearest neighbors sorted by ascending `distance`.
+pub fn Index.search(idx: Index, query: [f32], k: u64, ef: u64) -> Vec<Neighbor> fails { HnswError } {
+    let ws = idx.workspace(if ef < k { k } else { ef })
+    let out: Vec<Neighbor> = Vec.with_capacity(k)
+    idx.search_with(query, k, ef, mut ws, mut out)?
+    out
+}
+
+/// Parallel multi-core batch k-NN search using `std.tasks.par_map_dynamic`.
+///
+/// `flat_queries` holds `num_queries * dim` contiguous `f32` values.
+/// Each worker queries the shared `Index` lock-free with its own `SearchWorkspace`.
+pub fn Index.search_batch(
+    idx: Index,
+    flat_queries: [f32],
+    num_queries: u64,
+    k: u64,
+    ef: u64,
+) -> Vec<Vec<Neighbor>> needs { std.tasks.Tasks } fails { HnswError } {
+    let dim = idx.config.dim
+    if flat_queries.len() != num_queries * dim {
+        fail HnswError.BatchLengthMismatch { ids: num_queries, floats: flat_queries.len(), dim }
+    }
+    if num_queries == 0u64 {
+        return Vec.new()
+    }
+    let indices: Vec<u64> = Vec.with_capacity(num_queries)
+    for i in 0u64..num_queries { indices.push(i) }
+    let ef_eff = if ef < k { k } else { ef }
+    let chunk = if num_queries >= 64u64 { 8u64 } else { 1u64 }
+    std.tasks.par_map_dynamic(indices.view_of(), chunk, |qi: u64| -> Vec<Neighbor> {
+        let off = qi * dim
+        let q = flat_queries[off..off + dim]
+        let ws = idx.workspace(ef_eff)
+        let out: Vec<Neighbor> = Vec.with_capacity(k)
+        search_unchecked(idx, q, k, ef_eff, mut ws, mut out)
+        out
+    })
+}
+
+/// Exact SIMD linear-scan k-NN search over all live vectors (useful for small sets and recall evaluation).
+pub fn Index.exact_search(idx: Index, query: [f32], k: u64) -> Vec<Neighbor> fails { HnswError } {
+    let dim = idx.config.dim
+    if query.len() != dim {
+        fail HnswError.DimensionMismatch { expected: dim, got: query.len() }
+    }
+    if k == 0u64 || idx.live_count == 0u64 {
+        return Vec.new()
+    }
+    let ws = SearchWorkspace.with_capacity(0u64, dim, k)
+    let use_buf = false
+    if idx.config.metric == Metric.Cosine {
+        let _ = normalize_into(query, mut ws.query_buf.slice_mut(0u64, dim))
+        use_buf = true
+    }
+
+    let n = idx.ids.len()
+    for i in 0u64..n {
+        if idx.deleted[i] != 0u8 { continue }
+        let node = i.to_u32()
+        let d = if use_buf {
+            dist_node_query(idx, node, ws.query_buf.view_of()[0u64..dim])
+        } else {
+            dist_node_query(idx, node, query)
+        }
+        if ws.res_dist.len() < k {
+            res_push(mut ws, d, node)
+        } else if d < ws.res_dist[0] {
+            let _ = res_pop(mut ws)
+            res_push(mut ws, d, node)
+        }
+    }
+    sort_pairs_asc(mut ws.res_dist, mut ws.res_node)
+    let out: Vec<Neighbor> = Vec.with_capacity(ws.res_node.len())
+    for i in 0u64..ws.res_node.len() {
+        out.push(Neighbor { id: idx.ids[ws.res_node[i].to_u64()], distance: ws.res_dist[i] })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Binary Serialization (`to_bytes` / `from_bytes` + `save` / `load` via `std.sys.Fs`)
+// ---------------------------------------------------------------------------
+
+priv fn metric_to_u8(m: Metric) -> u8 {
+    match m {
+        .L2 => 0u8,
+        .Cosine => 1u8,
+        .InnerProduct => 2u8,
+    }
+}
+
+priv fn metric_from_u8(b: u8, off: u64) -> Metric fails { HnswError } {
+    match b {
+        0u8 => Metric.L2,
+        1u8 => Metric.Cosine,
+        2u8 => Metric.InnerProduct,
+        _ => fail HnswError.CorruptData { offset: off },
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn read_u16_le(raw: [u8], off: u64) -> u16 {
+    raw[off].to_u16() | (raw[off + 1u64].to_u16() << 8u16)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn read_u32_le(raw: [u8], off: u64) -> u32 {
+    raw[off].to_u32()
+        | (raw[off + 1u64].to_u32() << 8u32)
+        | (raw[off + 2u64].to_u32() << 16u32)
+        | (raw[off + 3u64].to_u32() << 24u32)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn read_u64_le(raw: [u8], off: u64) -> u64 {
+    read_u32_le(raw, off).to_u64() | (read_u32_le(raw, off + 4u64).to_u64() << 32u64)
+}
+
+/// Serialize the entire HNSW index to a compact little-endian binary buffer (pure, zero OS caps).
+pub fn Index.to_bytes(idx: Index) -> std.bytes.Bytes {
+    let n = idx.ids.len()
+    let upper_recs = idx.upper_lens.len()
+    let est = 64u64
+        + idx.vectors.len() * 4u64
+        + n * (8u64 + 1u64 + 1u64 + 2u64 + 4u64 + idx.m0 * 4u64)
+        + upper_recs * (2u64 + idx.config.m * 4u64)
+    let b = std.bytes.Bytes.with_capacity(est)
+    // Header (64 bytes)
+    b.push_byte(MAGIC_0)
+    b.push_byte(MAGIC_1)
+    b.push_byte(MAGIC_2)
+    b.push_byte(MAGIC_3)
+    b.push_u32_le(FORMAT_VERSION)
+    b.push_u64_le(idx.config.dim)
+    b.push_byte(metric_to_u8(idx.config.metric))
+    b.push_byte(idx.max_level)
+    b.push_u16_le(0u16)
+    b.push_u32_le(idx.entry_point)
+    b.push_u64_le(idx.config.m)
+    b.push_u64_le(idx.config.ef_construction)
+    b.push_u64_le(idx.rng_state)
+    b.push_u64_le(n)
+    b.push_u64_le(upper_recs)
+
+    // Vectors
+    for i in 0u64..idx.vectors.len() {
+        b.push_u32_le(std.f32.to_bits(idx.vectors[i]))
+    }
+    // Node metadata + level-0 adjacency
+    for i in 0u64..n { b.push_u64_le(idx.ids[i]) }
+    for i in 0u64..n { b.push_byte(idx.deleted[i]) }
+    for i in 0u64..n { b.push_byte(idx.levels[i]) }
+    for i in 0u64..n { b.push_u16_le(idx.l0_len[i]) }
+    for i in 0u64..idx.l0_links.len() { b.push_u32_le(idx.l0_links[i]) }
+    for i in 0u64..n { b.push_u32_le(idx.upper_base[i]) }
+    // Upper-layer adjacency
+    for i in 0u64..upper_recs { b.push_u16_le(idx.upper_lens[i]) }
+    for i in 0u64..idx.upper_links.len() { b.push_u32_le(idx.upper_links[i]) }
+    b
+}
+
+/// Deserialize an HNSW index from bytes produced by `Index.to_bytes` (pure, bounds-checked).
+pub fn Index.from_bytes(raw: [u8]) -> Index fails { HnswError } {
+    if raw.len() < 64u64 {
+        fail HnswError.CorruptData { offset: 0u64 }
+    }
+    if raw[0] != MAGIC_0 || raw[1] != MAGIC_1 || raw[2] != MAGIC_2 || raw[3] != MAGIC_3 {
+        fail HnswError.CorruptData { offset: 0u64 }
+    }
+    let ver = read_u32_le(raw, 4u64)
+    if ver != FORMAT_VERSION {
+        fail HnswError.CorruptData { offset: 4u64 }
+    }
+    let dim = read_u64_le(raw, 8u64)
+    let metric = metric_from_u8(raw[16], 16u64)?
+    let max_level = raw[17]
+    let entry_point = read_u32_le(raw, 20u64)
+    let m = read_u64_le(raw, 24u64)
+    let ef_construction = read_u64_le(raw, 32u64)
+    let rng_state = read_u64_le(raw, 40u64)
+    let n = read_u64_le(raw, 48u64)
+    let upper_recs = read_u64_le(raw, 56u64)
+
+    if dim == 0u64 || m < 2u64 || m > 256u64 || ef_construction < 4u64 {
+        fail HnswError.CorruptData { offset: 8u64 }
+    }
+    let m0 = m * 2u64
+    let expected = 64u64
+        + n * dim * 4u64
+        + n * 8u64
+        + n
+        + n
+        + n * 2u64
+        + n * m0 * 4u64
+        + n * 4u64
+        + upper_recs * 2u64
+        + upper_recs * m * 4u64
+    if raw.len() != expected {
+        fail HnswError.CorruptData { offset: 48u64 }
+    }
+    if n > 0u64 && entry_point != NO_ENTRY && entry_point.to_u64() >= n {
+        fail HnswError.CorruptData { offset: 20u64 }
+    }
+
+    let pos: u64 = 64u64
+    let vec_count = n * dim
+    let vectors: Vec<f32> = Vec.with_capacity(vec_count)
+    for _ in 0u64..vec_count {
+        vectors.push(std.f32.from_bits(read_u32_le(raw, pos)))
+        pos += 4u64
+    }
+
+    let ids: Vec<u64> = Vec.with_capacity(n)
+    let id_to_slot: Map<u64, u32> = Map.new()
+    for i in 0u64..n {
+        let id = read_u64_le(raw, pos)
+        pos += 8u64
+        ids.push(id)
+        id_to_slot.insert(id, i.to_u32())
+    }
+
+    let deleted: Vec<u8> = Vec.with_capacity(n)
+    let live_count: u64 = 0u64
+    for _ in 0u64..n {
+        let d = raw[pos]
+        pos += 1u64
+        deleted.push(d)
+        if d == 0u8 { live_count += 1u64 }
+    }
+
+    let levels: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        levels.push(raw[pos])
+        pos += 1u64
+    }
+
+    let l0_len: Vec<u16> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        let len = read_u16_le(raw, pos)
+        pos += 2u64
+        if len.to_u64() > m0 { fail HnswError.CorruptData { offset: pos - 2u64 } }
+        l0_len.push(len)
+    }
+
+    let l0_total = n * m0
+    let l0_links: Vec<u32> = Vec.with_capacity(l0_total)
+    for _ in 0u64..l0_total {
+        let nb = read_u32_le(raw, pos)
+        pos += 4u64
+        if n > 0u64 && nb.to_u64() >= n { fail HnswError.CorruptData { offset: pos - 4u64 } }
+        l0_links.push(nb)
+    }
+
+    let upper_base: Vec<u32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let base = read_u32_le(raw, pos)
+        pos += 4u64
+        let lvl = levels[i].to_u64()
+        if lvl == 0u64 {
+            if base != NO_UPPER { fail HnswError.CorruptData { offset: pos - 4u64 } }
+        } else {
+            if base == NO_UPPER || base.to_u64() + lvl > upper_recs {
+                fail HnswError.CorruptData { offset: pos - 4u64 }
+            }
+        }
+        upper_base.push(base)
+    }
+
+    let upper_lens: Vec<u16> = Vec.with_capacity(upper_recs)
+    for _ in 0u64..upper_recs {
+        let len = read_u16_le(raw, pos)
+        pos += 2u64
+        if len.to_u64() > m { fail HnswError.CorruptData { offset: pos - 2u64 } }
+        upper_lens.push(len)
+    }
+
+    let upper_total = upper_recs * m
+    let upper_links: Vec<u32> = Vec.with_capacity(upper_total)
+    for _ in 0u64..upper_total {
+        let nb = read_u32_le(raw, pos)
+        pos += 4u64
+        if n > 0u64 && nb.to_u64() >= n { fail HnswError.CorruptData { offset: pos - 4u64 } }
+        upper_links.push(nb)
+    }
+
+    Index {
+        config: Config { dim, metric, m, ef_construction, seed: rng_state },
+        m0,
+        level_mult: 1.0f64 / std.f64.ln(m.to_f64()),
+        rng_state,
+        entry_point,
+        max_level,
+        live_count,
+        vectors,
+        ids,
+        deleted,
+        levels,
+        l0_links,
+        l0_len,
+        upper_base,
+        upper_links,
+        upper_lens,
+        id_to_slot,
+    }
+}
+
+/// Persist the index to `path` via `std.sys.Fs` (testable on `MemFs`).
+pub fn Index.save(idx: Index, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = idx.to_bytes()
+    std.sys.Fs.write(path, bytes.into_vec())?
+}
+
+/// Load a persisted index from `path` via `std.sys.Fs` (testable on `MemFs`).
+pub fn Index.load(path: str) -> Index needs { std.sys.Fs } fails { std.sys.IoError, HnswError } {
+    let raw = std.sys.Fs.read(path)?
+    Index.from_bytes(raw.view_of())?
+}

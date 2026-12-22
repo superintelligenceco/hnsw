@@ -1,0 +1,482 @@
+namespace hnsw
+
+// Deterministic test PRNG (LCG/xorshift) for generating repeatable embeddings
+@overflow(wrap)
+priv fn test_rng(mut s: u64) -> u64 {
+    let x = s ^ (s >> 12u64)
+    x = x ^ (x << 25u64)
+    x = x ^ (x >> 27u64)
+    s = x
+    x * 0x2545_F491_4F6C_DD1Du64
+}
+
+priv fn test_f32(mut s: u64) -> f32 {
+    let r = test_rng(mut s)
+    let u = ((r >> 40u64).to_f32()) * (1.0f32 / 16777216.0f32)
+    u * 2.0f32 - 1.0f32
+}
+
+priv fn make_dataset(n: u64, dim: u64, seed: u64) -> (Vec<u64>, Vec<f32>) {
+    let ids: Vec<u64> = Vec.with_capacity(n)
+    let vecs: Vec<f32> = Vec.with_capacity(n * dim)
+    let rng = seed
+    // Generate clustered + Gaussian-like vectors (realistic embedding geometry)
+    let num_clusters: u64 = 16u64
+    let centers: Vec<f32> = Vec.with_capacity(num_clusters * dim)
+    for _ in 0u64..(num_clusters * dim) {
+        centers.push(test_f32(mut rng))
+    }
+    for i in 0u64..n {
+        ids.push(1000u64 + i)
+        let c = (i % num_clusters) * dim
+        for d in 0u64..dim {
+            vecs.push(centers[c + d] + test_f32(mut rng) * 0.35f32)
+        }
+    }
+    (ids, vecs)
+}
+
+priv fn scalar_dot(a: [f32], b: [f32]) -> f32 {
+    let acc = 0.0f32
+    for i in 0u64..a.len() { acc += a[i] * b[i] }
+    acc
+}
+
+priv fn scalar_l2_sq(a: [f32], b: [f32]) -> f32 {
+    let acc = 0.0f32
+    for i in 0u64..a.len() {
+        let d = a[i] - b[i]
+        acc += d * d
+    }
+    acc
+}
+
+@overflow(wrap)
+priv fn scalar_sdot(a: [i8], b: [i8]) -> i32 {
+    let acc: i32 = 0i32
+    for i in 0u64..a.len() {
+        acc = acc + (a[i].to_i32() * b[i].to_i32())
+    }
+    acc
+}
+
+priv fn abs_f32(x: f32) -> f32 {
+    if x < 0.0f32 { -x } else { x }
+}
+
+// ---------------------------------------------------------------------------
+// Unit Tests: SIMD Kernels & SQ8 Quantization
+// ---------------------------------------------------------------------------
+
+test "SIMD dot_f32, l2_sq_f32, cosine_dist_f32 match scalar across all tail lengths" {
+    let dims: [u64; 11] = [1u64, 3u64, 4u64, 7u64, 8u64, 15u64, 16u64, 17u64, 31u64, 128u64, 768u64]
+    let rng = 0x1234_5678_9ABC_DEF1u64
+    for di in 0u64..dims.len() {
+        let dim = dims[di]
+        let a: Vec<f32> = Vec.with_capacity(dim)
+        let b: Vec<f32> = Vec.with_capacity(dim)
+        for _ in 0u64..dim {
+            a.push(test_f32(mut rng))
+            b.push(test_f32(mut rng))
+        }
+        let d_simd = dot_f32(a.view_of(), b.view_of())
+        let d_ref = scalar_dot(a.view_of(), b.view_of())
+        assert abs_f32(d_simd - d_ref) < 1e-3f32
+
+        let l2_simd = l2_sq_f32(a.view_of(), b.view_of())
+        let l2_ref = scalar_l2_sq(a.view_of(), b.view_of())
+        assert abs_f32(l2_simd - l2_ref) < 1e-3f32
+
+        let cos_self = cosine_dist_f32(a.view_of(), a.view_of())
+        assert abs_f32(cos_self) < 1e-5f32
+    }
+}
+
+test "SQ8 sdot_i8 matches exact scalar i8 dot product and approximates f32 dot" {
+    let dims: [u64; 6] = [1u64, 15u64, 16u64, 31u64, 32u64, 384u64]
+    let rng = 0xCAFE_BABE_1122_3344u64
+    for di in 0u64..dims.len() {
+        let dim = dims[di]
+        let fa: Vec<f32> = Vec.with_capacity(dim)
+        let fb: Vec<f32> = Vec.with_capacity(dim)
+        let qa: Vec<i8> = Vec.with_capacity(dim)
+        let qb: Vec<i8> = Vec.with_capacity(dim)
+        for _ in 0u64..dim {
+            fa.push(test_f32(mut rng))
+            fb.push(test_f32(mut rng))
+            qa.push(0i8)
+            qb.push(0i8)
+        }
+        let sa = quantize_sq8(fa.view_of(), mut qa.slice_mut(0u64, dim))
+        let sb = quantize_sq8(fb.view_of(), mut qb.slice_mut(0u64, dim))
+        let exact_i32 = scalar_sdot(qa.view_of(), qb.view_of())
+        let simd_i32 = sdot_i8(qa.view_of(), qb.view_of())
+        assert simd_i32 == exact_i32
+
+        let approx = sq8_dot_approx(qa.view_of(), sa, qb.view_of(), sb)
+        let truth = dot_f32(fa.view_of(), fb.view_of())
+        let tol = 0.05f32 * dim.to_f32() + 0.05f32
+        assert abs_f32(approx - truth) < tol
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Budget Proofs (`@budget(max_heap_allocs: 0)`)
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_kernels(a: [f32], b: [f32], qa: [i8], qb: [i8]) -> f32 {
+    let d1 = dot_f32(a, b)
+    let d2 = l2_sq_f32(a, b)
+    let d3 = cosine_dist_f32(a, b)
+    let di = sdot_i8(qa, qb).to_f32()
+    d1 + d2 + d3 + di
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_search_loop(idx: Index, q: [f32], mut ws: SearchWorkspace, mut out: Vec<Neighbor>) -> u64 {
+    let acc: u64 = 0u64
+    for _ in 0u64..20u64 {
+        let _ = try {
+            idx.search_with(q, 10u64, 48u64, mut ws, mut out)?
+            acc += out.len()
+        } catch {
+            HnswError.DimensionMismatch { .. } => { acc += 0u64 }
+            HnswError.InvalidConfig { .. } => { acc += 0u64 }
+            HnswError.DuplicateId { .. } => { acc += 0u64 }
+            HnswError.BatchLengthMismatch { .. } => { acc += 0u64 }
+            HnswError.CorruptData { .. } => { acc += 0u64 }
+        }
+    }
+    acc
+}
+
+test "SIMD kernels and warmed SearchWorkspace search_with perform zero heap allocations" {
+    let a: [f32; 64] = [0.25f32; 64]
+    let b: [f32; 64] = [0.5f32; 64]
+    let qa: [i8; 64] = [10i8; 64]
+    let qb: [i8; 64] = [-5i8; 64]
+    let s = zero_alloc_kernels(a, b, qa, qb)
+    assert s != 0.0f32
+
+    let (ids, vecs) = make_dataset(300u64, 32u64, 777u64)
+    let idx = Index.with_capacity(Config.default(32u64, Metric.Cosine), 300u64)?
+    idx.insert_batch(ids.view_of(), vecs.view_of())?
+    let ws = idx.workspace(48u64)
+    let out: Vec<Neighbor> = Vec.with_capacity(10u64)
+    // One warmup query ensures internal capacities are settled
+    idx.search_with(vecs.view_of()[0u64..32u64], 10u64, 48u64, mut ws, mut out)?
+    let total = zero_alloc_search_loop(idx, vecs.view_of()[32u64..64u64], mut ws, mut out)
+    assert total == 200u64
+}
+
+// ---------------------------------------------------------------------------
+// Recall@10 Verification (L2, Cosine, InnerProduct) vs Exact Brute Force
+// ---------------------------------------------------------------------------
+
+priv fn eval_recall_at_10(metric: Metric, n: u64, dim: u64, num_queries: u64, ef: u64) -> f64 fails { HnswError } {
+    let (ids, vecs) = make_dataset(n, dim, 0xA1B2_C3D4_E5F6_0708u64)
+    let idx = Index.with_capacity(Config.default(dim, metric), n)?
+    idx.insert_batch(ids.view_of(), vecs.view_of())?
+
+    let (_, qvecs) = make_dataset(num_queries, dim, 0x9988_7766_5544_3322u64)
+    let hits: u64 = 0u64
+    let ws = idx.workspace(ef)
+    let out: Vec<Neighbor> = Vec.with_capacity(10u64)
+
+    for qi in 0u64..num_queries {
+        let q = qvecs.view_of()[qi * dim..(qi + 1u64) * dim]
+        let truth = idx.exact_search(q, 10u64)?
+        idx.search_with(q, 10u64, ef, mut ws, mut out)?
+        assert out.len() == 10u64
+        // Verify sorted ascending
+        for j in 1u64..out.len() {
+            assert out[j - 1u64].distance <= out[j].distance + 1e-6f32
+        }
+        // Count intersection with ground truth top-10
+        for j in 0u64..out.len() {
+            let found = for t in 0u64..truth.len() {
+                if truth[t].id == out[j].id { break true }
+            } else {
+                false
+            }
+            if found { hits += 1u64 }
+        }
+    }
+    hits.to_f64() / (num_queries * 10u64).to_f64()
+}
+
+test "HNSW achieves >= 97% recall@10 on L2, Cosine, and InnerProduct (1000 x 64D)" {
+    let r_l2 = eval_recall_at_10(Metric.L2, 1000u64, 64u64, 50u64, 64u64)?
+    let r_cos = eval_recall_at_10(Metric.Cosine, 1000u64, 64u64, 50u64, 64u64)?
+    let r_ip = eval_recall_at_10(Metric.InnerProduct, 1000u64, 64u64, 50u64, 128u64)?
+    assert r_l2 >= 0.97f64
+    assert r_cos >= 0.97f64
+    assert r_ip >= 0.97f64
+}
+
+// ---------------------------------------------------------------------------
+// Tombstone Delete, Duplicate ID, Error Handling & MemFs Persistence
+// ---------------------------------------------------------------------------
+
+test "tombstone delete, duplicate rejection, and dimension validation work cleanly" {
+    let idx = Index.new(Config.default(4u64, Metric.L2))?
+    let v0: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let v1: [f32; 4] = [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let v2: [f32; 4] = [2.0f32, 0.0f32, 0.0f32, 0.0f32]
+    idx.insert(10u64, v0)?
+    idx.insert(20u64, v1)?
+    idx.insert(30u64, v2)?
+    assert idx.len() == 3u64
+    assert idx.live_len() == 3u64
+    assert idx.contains(10u64)
+
+    // Duplicate ID rejected
+    let dup_err = try {
+        idx.insert(10u64, v0)?
+        false
+    } catch {
+        HnswError.DuplicateId { id } => id == 10u64
+        HnswError.InvalidConfig { .. } | HnswError.DimensionMismatch { .. } | HnswError.BatchLengthMismatch { .. } | HnswError.CorruptData { .. } => false
+    }
+    assert dup_err
+
+    // Dimension mismatch rejected
+    let bad_v: [f32; 3] = [1.0f32, 2.0f32, 3.0f32]
+    let dim_err = try {
+        idx.insert(99u64, bad_v)?
+        false
+    } catch {
+        HnswError.DimensionMismatch { expected, got } => expected == 4u64 && got == 3u64
+        HnswError.InvalidConfig { .. } | HnswError.DuplicateId { .. } | HnswError.BatchLengthMismatch { .. } | HnswError.CorruptData { .. } => false
+    }
+    assert dim_err
+
+    // Delete closest vector to origin (id=10) -> next closest must be id=20
+    assert idx.delete(10u64)
+    assert !idx.delete(10u64)
+    assert !idx.contains(10u64)
+    assert idx.live_len() == 2u64
+
+    let res = idx.search(v0, 2u64, 16u64)?
+    assert res.len() == 2u64
+    assert res[0].id == 20u64
+    assert res[1].id == 30u64
+}
+
+test "binary serialization and MemFs save/load preserve exact search results" {
+    let (ids, vecs) = make_dataset(250u64, 32u64, 4242u64)
+    let idx = Index.with_capacity(Config.default(32u64, Metric.Cosine), 250u64)?
+    idx.insert_batch(ids.view_of(), vecs.view_of())?
+    assert idx.delete(ids[7])
+
+    let q = vecs.view_of()[0u64..32u64]
+    let before = idx.search(q, 10u64, 48u64)?
+
+    // Test save & load deterministically on in-memory MemFs (no real disk I/O)
+    provide { std.sys.Fs = std.sys.MemFs() } {
+        idx.save("/vectors.bhnw")?
+        let loaded = Index.load("/vectors.bhnw")?
+        assert loaded.len() == idx.len()
+        assert loaded.live_len() == idx.live_len()
+        assert !loaded.contains(ids[7])
+        let after = loaded.search(q, 10u64, 48u64)?
+        assert before.len() == after.len()
+        for i in 0u64..before.len() {
+            assert before[i].id == after[i].id
+            assert abs_f32(before[i].distance - after[i].distance) < 1e-6f32
+        }
+    }
+
+    // Corrupt header rejected safely
+    let bad: [u8; 8] = [0u8; 8]
+    let rejected = try {
+        let _ = Index.from_bytes(bad)?
+        false
+    } catch {
+        HnswError.CorruptData { .. } => true
+        HnswError.InvalidConfig { .. } | HnswError.DimensionMismatch { .. } | HnswError.DuplicateId { .. } | HnswError.BatchLengthMismatch { .. } => false
+    }
+    assert rejected
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Core Parallel Batch Search (`std.tasks.par_map_dynamic`)
+// ---------------------------------------------------------------------------
+
+test "search_batch matches sequential search across parallel worker pool" {
+    let (ids, vecs) = make_dataset(400u64, 32u64, 31415u64)
+    let idx = Index.with_capacity(Config.default(32u64, Metric.L2), 400u64)?
+    idx.insert_batch(ids.view_of(), vecs.view_of())?
+
+    let num_q: u64 = 40u64
+    let (_, qvecs) = make_dataset(num_q, 32u64, 27182u64)
+    let batch = provide { std.tasks.Tasks = std.tasks.PoolTasks } { idx.search_batch(qvecs.view_of(), num_q, 5u64, 48u64)? }
+    assert batch.len() == num_q
+
+    for qi in 0u64..num_q {
+        let q = qvecs.view_of()[qi * 32u64..(qi + 1u64) * 32u64]
+        let seq = idx.search(q, 5u64, 48u64)?
+        assert batch[qi].len() == seq.len()
+        for j in 0u64..seq.len() {
+            assert batch[qi][j].id == seq[j].id
+            assert abs_f32(batch[qi][j].distance - seq[j].distance) < 1e-6f32
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Property Test (`std.Tape`)
+// ---------------------------------------------------------------------------
+
+test "property: SIMD kernels match scalar and HNSW results are sorted, unique, and live" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let dim = (t.draw<u8>() % 33u8).to_u64() + 1u64
+    let a: Vec<f32> = Vec.with_capacity(dim)
+    let b: Vec<f32> = Vec.with_capacity(dim)
+    for _ in 0u64..dim {
+        let x = (t.draw<i8>().to_f32()) * 0.05f32
+        let y = (t.draw<i8>().to_f32()) * 0.05f32
+        a.push(x)
+        b.push(y)
+    }
+    assert abs_f32(dot_f32(a.view_of(), b.view_of()) - scalar_dot(a.view_of(), b.view_of())) < 1e-3f32
+    assert abs_f32(l2_sq_f32(a.view_of(), b.view_of()) - scalar_l2_sq(a.view_of(), b.view_of())) < 1e-3f32
+
+    let idx = Index.new(Config { dim, metric: Metric.L2, m: 4u64, ef_construction: 16u64, seed: 1u64 })?
+    let n: u64 = 12u64
+    let vec: Vec<f32> = Vec.with_capacity(dim)
+    for i in 0u64..n {
+        vec.clear()
+        for _ in 0u64..dim {
+            vec.push((t.draw<i8>().to_f32()) * 0.1f32)
+        }
+        idx.insert(i + 1u64, vec.view_of())?
+    }
+    let _ = idx.delete(3u64)
+    let res = idx.search(a.view_of(), 5u64, 16u64)?
+    assert res.len() == 5u64
+    for i in 0u64..res.len() {
+        assert res[i].id != 3u64
+        if i > 0u64 {
+            assert res[i - 1u64].distance <= res[i].distance + 1e-6f32
+        }
+        for j in (i + 1u64)..res.len() {
+            assert res[i].id != res[j].id
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Built-in Benchmarks (`blood bench`) — indexed ring + black_box prevents hoisting
+// ---------------------------------------------------------------------------
+
+pub fn bench_dot_f32_768d(mut b: std.perf.Bencher) -> u64 {
+    let (_, a_all) = make_dataset(16u64, 768u64, 0x1111_2222u64)
+    let (_, c_all) = make_dataset(16u64, 768u64, 0x3333_4444u64)
+    let a = a_all.view_of()
+    let c = c_all.view_of()
+    let step: u64 = 0u64
+    let acc: u64 = 0u64
+    while b.step() {
+        let off = (std.u64.black_box(step) & 15u64) * 768u64
+        let d = dot_f32(a[off..off + 768u64], c[off..off + 768u64])
+        acc = acc ^ std.f32.to_bits(std.f32.black_box(d)).to_u64()
+        step += 1u64
+    }
+    acc
+}
+
+pub fn bench_l2_sq_f32_768d(mut b: std.perf.Bencher) -> u64 {
+    let (_, a_all) = make_dataset(16u64, 768u64, 0x1111_2222u64)
+    let (_, c_all) = make_dataset(16u64, 768u64, 0x3333_4444u64)
+    let a = a_all.view_of()
+    let c = c_all.view_of()
+    let step: u64 = 0u64
+    let acc: u64 = 0u64
+    while b.step() {
+        let off = (std.u64.black_box(step) & 15u64) * 768u64
+        let d = l2_sq_f32(a[off..off + 768u64], c[off..off + 768u64])
+        acc = acc ^ std.f32.to_bits(std.f32.black_box(d)).to_u64()
+        step += 1u64
+    }
+    acc
+}
+
+pub fn bench_sdot_i8_768d(mut b: std.perf.Bencher) -> u64 {
+    let qa: Vec<i8> = Vec.with_capacity(16u64 * 768u64)
+    let qb: Vec<i8> = Vec.with_capacity(16u64 * 768u64)
+    for i in 0u64..(16u64 * 768u64) {
+        qa.push(((i % 127u64).to_i32() - 63i32).to_i8())
+        qb.push((((i * 7u64) % 127u64).to_i32() - 63i32).to_i8())
+    }
+    let a = qa.view_of()
+    let c = qb.view_of()
+    let step: u64 = 0u64
+    let acc: u64 = 0u64
+    while b.step() {
+        let off = (std.u64.black_box(step) & 15u64) * 768u64
+        let d = sdot_i8(a[off..off + 768u64], c[off..off + 768u64])
+        acc = acc ^ std.i32.black_box(d).to_u64()
+        step += 1u64
+    }
+    acc
+}
+
+pub fn bench_hnsw_search_5k_128d(mut b: std.perf.Bencher) -> u64 {
+    let (ids, vecs) = make_dataset(5000u64, 128u64, 0x55AA_1234u64)
+    let idx = try {
+        let ix = Index.with_capacity(Config.default(128u64, Metric.Cosine), 5000u64)?
+        ix.insert_batch(ids.view_of(), vecs.view_of())?
+        ix
+    } catch {
+        HnswError.InvalidConfig { .. } | HnswError.DimensionMismatch { .. } | HnswError.DuplicateId { .. } | HnswError.BatchLengthMismatch { .. } | HnswError.CorruptData { .. } => return 0u64
+    }
+    let (_, qvecs) = make_dataset(64u64, 128u64, 0xDEAD_BEEFu64)
+    let ws = idx.workspace(64u64)
+    let out: Vec<Neighbor> = Vec.with_capacity(10u64)
+    let qi: u64 = 0u64
+    let acc: u64 = 0u64
+    while b.step() {
+        let off = (std.u64.black_box(qi) & 63u64) * 128u64
+        let q = qvecs.view_of()[off..off + 128u64]
+        let ok = try {
+            idx.search_with(q, 10u64, 64u64, mut ws, mut out)?
+            true
+        } catch {
+            HnswError.InvalidConfig { .. } | HnswError.DimensionMismatch { .. } | HnswError.DuplicateId { .. } | HnswError.BatchLengthMismatch { .. } | HnswError.CorruptData { .. } => false
+        }
+        if ok && out.len() > 0u64 {
+            acc = acc ^ std.u64.black_box(out[0].id)
+        }
+        qi += 1u64
+    }
+    acc
+}
+
+pub fn bench_exact_search_5k_128d(mut b: std.perf.Bencher) -> u64 {
+    let (ids, vecs) = make_dataset(5000u64, 128u64, 0x55AA_1234u64)
+    let idx = try {
+        let ix = Index.with_capacity(Config.default(128u64, Metric.Cosine), 5000u64)?
+        ix.insert_batch(ids.view_of(), vecs.view_of())?
+        ix
+    } catch {
+        HnswError.InvalidConfig { .. } | HnswError.DimensionMismatch { .. } | HnswError.DuplicateId { .. } | HnswError.BatchLengthMismatch { .. } | HnswError.CorruptData { .. } => return 0u64
+    }
+    let (_, qvecs) = make_dataset(64u64, 128u64, 0xDEAD_BEEFu64)
+    let qi: u64 = 0u64
+    let acc: u64 = 0u64
+    while b.step() {
+        let off = (std.u64.black_box(qi) & 63u64) * 128u64
+        let q = qvecs.view_of()[off..off + 128u64]
+        let id0 = try {
+            let res = idx.exact_search(q, 10u64)?
+            if res.len() > 0u64 { res[0].id } else { 0u64 }
+        } catch {
+            HnswError.InvalidConfig { .. } | HnswError.DimensionMismatch { .. } | HnswError.DuplicateId { .. } | HnswError.BatchLengthMismatch { .. } | HnswError.CorruptData { .. } => 0u64
+        }
+        acc = acc ^ std.u64.black_box(id0)
+        qi += 1u64
+    }
+    acc
+}
