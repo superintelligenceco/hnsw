@@ -1,5 +1,7 @@
 # hnsw (Blood)
 
+[![BloodPkg](https://bloodpkg.org/badge/superintelligenceco/hnsw.svg)](https://bloodpkg.org/pkg/superintelligenceco/hnsw/)
+
 High-performance, SIMD-accelerated pure-**Blood** **HNSW** (Hierarchical Navigable Small World) Approximate Nearest Neighbor vector index — built for embeddings, RAG, semantic search, and vector databases with zero external dependencies.
 
 ## Why `hnsw`?
